@@ -103,6 +103,14 @@
   .pay-summary { background: var(--bg2); border-radius: var(--radius); padding: 10px; font-size: 13px; margin-bottom: 4px; }
   .pay-row { display: flex; justify-content: space-between; margin-bottom: 4px; }
   .pay-row.total { border-top: 1px solid var(--border); padding-top: 6px; margin-top: 4px; font-weight: 600; }
+  .badge-appr { background: var(--blue-light); color: var(--blue-dark); }
+  .modal-box.wide { width: min(680px, 94vw); }
+  .inv-row { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 8px; font-size: 13px; }
+  .inv-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+  .inv-head label { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 14px; font-weight: 600; color: var(--text); cursor: pointer; }
+  .inv-head input { width: auto; }
+  .inv-sub { color: var(--text2); font-size: 12px; margin-top: 4px; line-height: 1.6; }
+  .inv-warn { color: var(--amber-text); }
 </style>
 </head>
 <body>
@@ -129,6 +137,7 @@
     <h1>ניהול לקוחות</h1>
     <div class="top-actions">
       <input id="search-input" type="text" placeholder="חיפוש לקוח..." oninput="render()" />
+      <button class="btn btn-primary" id="inv-btn" onclick="openInvoices()"><i class="ti ti-file-invoice"></i> הכנת חשבוניות</button>
       <button class="btn btn-green" onclick="exportExcel()"><i class="ti ti-file-spreadsheet"></i> ייצוא לאקסל</button>
       <button class="btn btn-primary" onclick="openAddModal()"><i class="ti ti-plus"></i> לקוח חדש</button>
     </div>
@@ -141,6 +150,7 @@
     <button class="btn" style="padding:3px 10px;font-size:12px;color:var(--text3)" onclick="resetSetup()"><i class="ti ti-settings"></i></button>
   </div>
 
+  <div id="years-bar" class="months-bar" style="margin-bottom:8px"></div>
   <div id="months-bar" class="months-bar"></div>
   <div id="stats-row" class="stats-row"></div>
 
@@ -167,7 +177,17 @@
 const COLORS=[{bg:'#B5D4F4',txt:'#0C447C'},{bg:'#9FE1CB',txt:'#085041'},{bg:'#F5C4B3',txt:'#712B13'},{bg:'#F4C0D1',txt:'#72243E'},{bg:'#C0DD97',txt:'#27500A'},{bg:'#FAC775',txt:'#633806'},{bg:'#CECBF6',txt:'#3C3489'},{bg:'#F7C1C1',txt:'#791F1F'}];
 const MONTHS=['ינואר','פברואר','מרץ','אפריל','מאי','יוני','יולי','אוגוסט','ספטמבר','אוקטובר','נובמבר','דצמבר'];
 
-let clients=[], nextId=1, selectedMonth=new Date().getMonth(), sortCol='name', sortDir=1, editingId=null;
+// מפתח חודש רציף: 0-11 = ינואר-דצמבר 2026 (הנתונים הקיימים, ללא שינוי), 12 = ינואר 2027 וכן הלאה
+const BASE_YEAR=2026;
+const VAT_RATE=0.18;            // לעדכן כאן אם שיעור המע"מ משתנה
+const ALLOCATION_LIMIT=5000;    // מעל סכום זה לפני מע"מ נדרש מספר הקצאה
+const yearOf=k=>BASE_YEAR+Math.floor(k/12);
+const monthLabel=k=>MONTHS[k%12]+' '+yearOf(k);
+const currentKey=()=>Math.max(0,(new Date().getFullYear()-BASE_YEAR)*12+new Date().getMonth());
+const esc=v=>String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+let loaded=false;
+
+let clients=[], nextId=1, selectedMonth=currentKey(), sortCol='name', sortDir=1, editingId=null;
 let SHEETS_URL='', saveTimer=null;
 
 // ===== Setup =====
@@ -207,16 +227,19 @@ async function loadFromSheets(){
   try{
     const res=await fetch(SHEETS_URL+'?action=getAll');
     const data=await res.json();
-    clients=data.clients||[];
+    if(!Array.isArray(data.clients)) throw new Error('bad data');
+    clients=data.clients;
     nextId=data.nextId||1;
+    loaded=true;
     setSyncStatus('ok','מסונכרן עם Google Sheets ✓');
     render();
   } catch(e){
-    setSyncStatus('err','שגיאת חיבור — בדוק את ה-URL');
+    setSyncStatus('err',loaded?'הרענון נכשל — מוצגים הנתונים מהטעינה הקודמת':'שגיאת חיבור — לא ניתן לערוך עד שהנתונים ייטענו. לחץ על רענן');
   }
 }
 
 async function saveToSheets(){
+  if(!loaded){ setSyncStatus('err','לא נשמר — הנתונים עוד לא נטענו מהגיליון. לחץ על רענן'); return; }
   setSyncStatus('loading','שומר...');
   try{
     await fetch(SHEETS_URL, {
@@ -235,15 +258,37 @@ function scheduleSave(){
 }
 
 // ===== Logic =====
-function getMonthCharge(c,month){ return c.type==='retainer'?c.price:(c.meetings[month]||0)*c.price; }
+// התנאים (סוג ומחיר) שהיו בתוקף בחודש מסוים. לקוח בלי היסטוריה: התנאים הנוכחיים חלים על כל החודשים, כמו קודם
+function termAt(c,month){
+  if(!c.terms) return c;
+  let t=c.terms[0]; c.terms.forEach(x=>{ if(x.from<=month) t=x; });
+  return t;
+}
+// שינוי מחיר או סוג חל מהחודש המוצג ואילך, וחודשים קודמים נשארים כפי שהיו
+function changeTerms(c,type,price){
+  const now=termAt(c,selectedMonth);
+  if(now.type===type&&now.price===price) return;
+  const old=c.terms||[{from:0,type:c.type,price:c.price}];
+  c.terms=old.filter(t=>t.from<selectedMonth).concat({from:selectedMonth,type,price});
+  c.type=type; c.price=price;
+}
+function getMonthCharge(c,month){
+  if(month<(c.startMonth||0)) return 0;
+  const t=termAt(c,month);
+  return t.type==='retainer'?t.price:(c.meetings[month]||0)*t.price;
+}
 function getCumulativeDebt(c,upToMonth){ let ch=0,pd=0; for(let m=0;m<=upToMonth;m++){ch+=getMonthCharge(c,m);pd+=(c.paid[m]||0);} return ch-pd; }
 function getPrevDebt(c,month){ return month===0?0:getCumulativeDebt(c,month-1); }
 function getDisplayDebt(c,month){ return getCumulativeDebt(c,month); }
 function getFiltered(){ const q=(document.getElementById('search-input')?.value||'').toLowerCase(); return clients.filter(c=>c.name.toLowerCase().includes(q)); }
 
 function initMonths(){
+  const yb=document.getElementById('years-bar'); yb.innerHTML='';
+  const lastYear=Math.max(yearOf(currentKey())+1,yearOf(selectedMonth));
+  for(let y=BASE_YEAR;y<=lastYear;y++){ const b=document.createElement('button'); b.className='month-pill'+(y===yearOf(selectedMonth)?' active':''); b.textContent=y; b.onclick=()=>{selectedMonth=(y-BASE_YEAR)*12+selectedMonth%12;render();}; yb.appendChild(b); }
   const bar=document.getElementById('months-bar'); bar.innerHTML='';
-  MONTHS.forEach((m,i)=>{ const btn=document.createElement('button'); btn.className='month-pill'+(i===selectedMonth?' active':''); btn.textContent=m; btn.onclick=()=>{selectedMonth=i;render();}; bar.appendChild(btn); });
+  const yearStart=selectedMonth-selectedMonth%12;
+  MONTHS.forEach((m,mi)=>{ const i=yearStart+mi; const btn=document.createElement('button'); btn.className='month-pill'+(i===selectedMonth?' active':''); btn.textContent=m; btn.onclick=()=>{selectedMonth=i;render();}; bar.appendChild(btn); });
 }
 
 function renderStats(){
@@ -251,7 +296,7 @@ function renderStats(){
   const stats=[
     {label:'לקוחות',value:f.length},
     {label:'פגישות החודש',value:f.reduce((s,c)=>s+(c.meetings[selectedMonth]||0),0)},
-    {label:'חיוב '+MONTHS[selectedMonth],value:'₪'+f.reduce((s,c)=>s+getMonthCharge(c,selectedMonth),0).toLocaleString()},
+    {label:'חיוב '+monthLabel(selectedMonth),value:'₪'+f.reduce((s,c)=>s+getMonthCharge(c,selectedMonth),0).toLocaleString()},
     {label:'חוב מצטבר',value:'₪'+f.reduce((s,c)=>s+Math.max(0,getDisplayDebt(c,selectedMonth)),0).toLocaleString(),red:true},
     {label:'חשבוניות יצאו',value:f.filter(c=>c.invoiced[selectedMonth]).length+'/'+f.length,green:true},
   ];
@@ -261,15 +306,15 @@ function renderStats(){
 function renderTable(){
   const cols=[
     {key:'name',label:'שם לקוח',w:'18%'},{key:'type',label:'סוג',w:'15%'},{key:'price',label:'מחיר',w:'9%'},
-    {key:'meetings',label:'פגישות',w:'12%'},{key:'total',label:'חיוב '+MONTHS[selectedMonth],w:'12%'},
+    {key:'meetings',label:'פגישות',w:'12%'},{key:'total',label:'חיוב '+monthLabel(selectedMonth),w:'12%'},
     {key:'debt',label:'חוב מצטבר',w:'14%'},{key:'invoiced',label:'חשבונית',w:'10%'},{key:'notes',label:'הערות',w:'10%'},
   ];
   document.getElementById('table-header').innerHTML=cols.map(c=>`<th style="width:${c.w}" onclick="sortBy('${c.key}')">${c.label}${c.key===sortCol?(sortDir>0?' ↑':' ↓'):''}</th>`).join('');
 
   const sorted=getFiltered().sort((a,b)=>{
     let av,bv;
-    if(sortCol==='name'){av=a.name;bv=b.name;}else if(sortCol==='type'){av=a.type;bv=b.type;}
-    else if(sortCol==='price'){av=a.price;bv=b.price;}else if(sortCol==='meetings'){av=a.meetings[selectedMonth]||0;bv=b.meetings[selectedMonth]||0;}
+    if(sortCol==='name'){av=a.name;bv=b.name;}else if(sortCol==='type'){av=termAt(a,selectedMonth).type;bv=termAt(b,selectedMonth).type;}
+    else if(sortCol==='price'){av=termAt(a,selectedMonth).price;bv=termAt(b,selectedMonth).price;}else if(sortCol==='meetings'){av=a.meetings[selectedMonth]||0;bv=b.meetings[selectedMonth]||0;}
     else if(sortCol==='total'){av=getMonthCharge(a,selectedMonth);bv=getMonthCharge(b,selectedMonth);}
     else if(sortCol==='debt'){av=getDisplayDebt(a,selectedMonth);bv=getDisplayDebt(b,selectedMonth);}
     else if(sortCol==='invoiced'){av=a.invoiced[selectedMonth]?1:0;bv=b.invoiced[selectedMonth]?1:0;}
@@ -284,21 +329,22 @@ function renderTable(){
   empty.style.display='none';
 
   tbody.innerHTML=sorted.map(c=>{
+    const term=termAt(c,selectedMonth);
     const meetings=c.meetings[selectedMonth]||0;
     const monthCharge=getMonthCharge(c,selectedMonth);
     const debt=getDisplayDebt(c,selectedMonth);
     const prevDebt=getPrevDebt(c,selectedMonth);
     const color=COLORS[c.color%COLORS.length];
     const initials=c.name.split(' ').map(w=>w[0]).join('').slice(0,2);
-    const typeSeg=`<div class="seg"><button class="${c.type==='session'?'active-session':''}" onclick="setType(${c.id},'session')">פגישה</button><button class="${c.type==='retainer'?'active-retainer':''}" onclick="setType(${c.id},'retainer')">ריטיינר</button></div>`;
-    const meetingsCell=`<div class="meetings-ctrl"><button class="action-btn" onclick="changeMeetings(${c.id},-1)"><i class="ti ti-minus"></i></button><span style="min-width:18px;text-align:center;font-weight:600">${meetings}</span><button class="action-btn" onclick="changeMeetings(${c.id},1)"><i class="ti ti-plus"></i></button>${c.type==='retainer'?'<span class="retainer-tag">מעקב</span>':''}</div>`;
-    const totalCell=c.type==='retainer'?`₪${monthCharge.toLocaleString()}`:`₪${monthCharge.toLocaleString()} <span style="font-size:11px;color:var(--text2)">(${meetings}×${c.price})</span>`;
+    const typeSeg=`<div class="seg"><button class="${term.type==='session'?'active-session':''}" onclick="setType(${c.id},'session')">פגישה</button><button class="${term.type==='retainer'?'active-retainer':''}" onclick="setType(${c.id},'retainer')">ריטיינר</button></div>`;
+    const meetingsCell=`<div class="meetings-ctrl"><button class="action-btn" onclick="changeMeetings(${c.id},-1)"><i class="ti ti-minus"></i></button><span style="min-width:18px;text-align:center;font-weight:600">${meetings}</span><button class="action-btn" onclick="changeMeetings(${c.id},1)"><i class="ti ti-plus"></i></button>${term.type==='retainer'?'<span class="retainer-tag">מעקב</span>':''}</div>`;
+    const totalCell=term.type==='retainer'?`₪${monthCharge.toLocaleString()}`:`₪${monthCharge.toLocaleString()} <span style="font-size:11px;color:var(--text2)">(${meetings}×${term.price})</span>`;
     let debtCell;
     if(debt<=0){debtCell=`<span class="badge badge-clear">שולם</span>`;}
     else{ const hasCarry=prevDebt>0; debtCell=`<div><span class="badge ${hasCarry?'badge-accum':'badge-debt'}">₪${debt.toLocaleString()}</span>${hasCarry?`<span class="accum-hint">כולל ₪${prevDebt.toLocaleString()} מחודשים קודמים</span>`:''}<button class="action-btn" onclick="openPayModal(${c.id})"><i class="ti ti-cash"></i></button></div>`; }
-    const invBadge=`<button class="inv-toggle" onclick="toggleInvoice(${c.id})"><span class="badge ${c.invoiced[selectedMonth]?'badge-inv':'badge-noinv'}">${c.invoiced[selectedMonth]?'✓ יצאה':'לא יצאה'}</span></button>`;
-    const noteDisplay=c.notes?`<span class="note-cell" onclick="openNoteModal(${c.id})" title="${c.notes.replace(/"/g,'&quot;')}">${c.notes}</span>`:`<button class="action-btn" onclick="openNoteModal(${c.id})"><i class="ti ti-pencil"></i></button>`;
-    return `<tr><td><div style="display:flex;align-items:center;gap:8px;"><div class="avatar" style="background:${color.bg};color:${color.txt}">${initials}</div><div><div style="font-weight:600;white-space:nowrap">${c.name}</div><div style="display:flex;gap:3px;margin-top:2px"><button class="action-btn" style="font-size:13px;padding:1px 4px" onclick="openEditModal(${c.id})"><i class="ti ti-edit"></i></button><button class="action-btn" style="font-size:13px;padding:1px 4px;color:var(--red)" onclick="deleteClient(${c.id})"><i class="ti ti-trash"></i></button></div></div></div></td><td>${typeSeg}</td><td>₪${c.price.toLocaleString()}</td><td>${meetingsCell}</td><td>${totalCell}</td><td>${debtCell}</td><td>${invBadge}</td><td>${noteDisplay}</td></tr>`;
+    const invBadge=`<button class="inv-toggle" onclick="toggleInvoice(${c.id})"><span class="badge ${c.invoiced[selectedMonth]?'badge-inv':isApproved(c,selectedMonth)?'badge-appr':'badge-noinv'}">${c.invoiced[selectedMonth]?'✓ יצאה':isApproved(c,selectedMonth)?'אושרה':'לא יצאה'}</span></button>`;
+    const noteDisplay=c.notes?`<span class="note-cell" onclick="openNoteModal(${c.id})" title="${esc(c.notes)}">${esc(c.notes)}</span>`:`<button class="action-btn" onclick="openNoteModal(${c.id})"><i class="ti ti-pencil"></i></button>`;
+    return `<tr><td><div style="display:flex;align-items:center;gap:8px;"><div class="avatar" style="background:${color.bg};color:${color.txt}">${initials}</div><div><div style="font-weight:600;white-space:nowrap">${esc(c.name)}</div><div style="display:flex;gap:3px;margin-top:2px"><button class="action-btn" style="font-size:13px;padding:1px 4px" onclick="openEditModal(${c.id})"><i class="ti ti-edit"></i></button><button class="action-btn" style="font-size:13px;padding:1px 4px;color:var(--red)" onclick="deleteClient(${c.id})"><i class="ti ti-trash"></i></button></div></div></div></td><td>${typeSeg}</td><td>₪${term.price.toLocaleString()}</td><td>${meetingsCell}</td><td>${totalCell}</td><td>${debtCell}</td><td>${invBadge}</td><td>${noteDisplay}</td></tr>`;
   }).join('');
 }
 
@@ -306,23 +352,28 @@ function sortBy(key){if(sortCol===key)sortDir*=-1;else{sortCol=key;sortDir=1;}re
 function changeMeetings(id,delta){const c=clients.find(x=>x.id===id);if(!c)return;c.meetings[selectedMonth]=Math.max(0,(c.meetings[selectedMonth]||0)+delta);scheduleSave();render();}
 function deleteClient(id){if(!confirm('למחוק לקוח זה?'))return;clients=clients.filter(c=>c.id!==id);scheduleSave();render();}
 function toggleInvoice(id){const c=clients.find(x=>x.id===id);if(!c)return;c.invoiced[selectedMonth]=!c.invoiced[selectedMonth];scheduleSave();render();}
-function setType(id,type){const c=clients.find(x=>x.id===id);if(!c)return;c.type=type;scheduleSave();render();}
+function setType(id,type){const c=clients.find(x=>x.id===id);if(!c)return;changeTerms(c,type,termAt(c,selectedMonth).price);scheduleSave();render();}
 
-function openModal(html){document.getElementById('modal-box').innerHTML=html;document.getElementById('modal-overlay').classList.add('open');}
+function openModal(html,wide){document.getElementById('modal-box').classList.toggle('wide',!!wide);document.getElementById('modal-box').innerHTML=html;document.getElementById('modal-overlay').classList.add('open');}
 function closeModal2(){document.getElementById('modal-overlay').classList.remove('open');}
 function handleOverlayClick(e){if(e.target===document.getElementById('modal-overlay'))closeModal2();}
-function openAddModal(){editingId=null;showClientModal({name:'',price:'',type:'session',notes:''});}
-function openEditModal(id){editingId=id;const c=clients.find(x=>x.id===id);showClientModal({name:c.name,price:c.price,type:c.type,notes:c.notes||''});}
+function openAddModal(){editingId=null;showClientModal({name:'',price:'',type:'session',notes:'',taxId:'',email:'',vat:''});}
+function openEditModal(id){editingId=id;const c=clients.find(x=>x.id===id);const t=termAt(c,selectedMonth);showClientModal({name:c.name,price:t.price,type:t.type,notes:c.notes||'',taxId:c.taxId||'',email:c.email||'',vat:c.vat||''});}
 
-function showClientModal({name,price,type,notes}){
+function showClientModal({name,price,type,notes,taxId,email,vat}){
   openModal(`<div class="modal-header"><span>${editingId?'עריכת לקוח':'לקוח חדש'}</span><button class="action-btn" onclick="closeModal2()"><i class="ti ti-x"></i></button></div>
-    <label>שם הלקוח</label><input id="m-name" type="text" value="${name}" placeholder="שם מלא" />
+    <label>שם הלקוח</label><input id="m-name" type="text" value="${esc(name)}" placeholder="שם מלא" />
     <label>סוג התקשרות</label>
     <div class="radio-row"><label><input type="radio" name="m-type" value="session" ${type==='session'?'checked':''} onchange="updatePriceLabel()" /> פגישה</label><label><input type="radio" name="m-type" value="retainer" ${type==='retainer'?'checked':''} onchange="updatePriceLabel()" /> ריטיינר</label></div>
     <label id="price-label">${type==='retainer'?'תשלום חודשי קבוע (₪)':'מחיר לפגישה (₪)'}</label>
     <input id="m-price" type="number" value="${price}" placeholder="0" min="0" />
     <p class="price-hint" id="price-hint">${type==='retainer'?'פגישות למעקב בלבד — הסכום לא ישתנה':'כל פגישה תחושב לפי מחיר זה'}</p>
-    <label>הערות</label><textarea id="m-notes" placeholder="הערות...">${notes}</textarea>
+    <p class="price-hint">${editingId?`שינוי מחיר או סוג יחול מ${monthLabel(selectedMonth)} ואילך. חודשים קודמים לא ישתנו.`:`החיוב יתחיל מ${monthLabel(selectedMonth)}.`}</p>
+    <label>המחיר</label>
+    <select id="m-vat" style="width:100%;font-family:inherit;font-size:14px;padding:7px 11px;border:1px solid var(--border2);border-radius:var(--radius);background:var(--bg);color:var(--text)"><option value="" ${!vat?'selected':''}>לפי ההערות (ברירת מחדל: לפני מע"מ)</option><option value="before" ${vat==='before'?'selected':''}>לפני מע"מ</option><option value="included" ${vat==='included'?'selected':''}>כולל מע"מ</option></select>
+    <label>ח.פ. / ת.ז. / עוסק (לחשבונית)</label><input id="m-taxid" type="text" inputmode="numeric" value="${esc(taxId)}" />
+    <label>מייל לשליחת חשבונית</label><input id="m-email" type="text" inputmode="email" dir="ltr" value="${esc(email)}" />
+    <label>הערות</label><textarea id="m-notes" placeholder="הערות...">${esc(notes)}</textarea>
     <div class="modal-footer"><button class="btn" onclick="closeModal2()">ביטול</button><button class="btn btn-primary" onclick="saveClient()">שמור</button></div>`);
 }
 function updatePriceLabel(){const t=document.querySelector('input[name="m-type"]:checked')?.value||'session';document.getElementById('price-label').textContent=t==='retainer'?'תשלום חודשי קבוע (₪)':'מחיר לפגישה (₪)';document.getElementById('price-hint').textContent=t==='retainer'?'פגישות למעקב בלבד — הסכום לא ישתנה':'כל פגישה תחושב לפי מחיר זה';}
@@ -332,23 +383,25 @@ function saveClient(){
   const type=document.querySelector('input[name="m-type"]:checked')?.value||'session';
   const notes=(document.getElementById('m-notes').value||'').trim();
   if(!name)return;
-  if(editingId){const c=clients.find(x=>x.id===editingId);c.name=name;c.price=price;c.type=type;c.notes=notes;}
-  else clients.push({id:nextId++,name,type,price,color:clients.length%COLORS.length,meetings:{},paid:{},invoiced:{},notes});
+  let c;
+  if(editingId){c=clients.find(x=>x.id===editingId);c.name=name;changeTerms(c,type,price);c.notes=notes;}
+  else {c={id:nextId++,name,type,price,color:clients.length%COLORS.length,meetings:{},paid:{},invoiced:{},notes,startMonth:selectedMonth};clients.push(c);}
+  [['vat','m-vat'],['taxId','m-taxid'],['email','m-email']].forEach(([k,id])=>{const v=document.getElementById(id).value.trim(); if(v)c[k]=v; else delete c[k];});
   scheduleSave();closeModal2();render();
 }
 function openNoteModal(id){
   const c=clients.find(x=>x.id===id);
-  openModal(`<div class="modal-header"><span>הערות — ${c.name}</span><button class="action-btn" onclick="closeModal2()"><i class="ti ti-x"></i></button></div>
-    <textarea id="m-note-text" style="width:100%;min-height:110px;margin-top:12px;padding:8px;font-size:14px;border:1px solid rgba(0,0,0,0.22);border-radius:8px;background:#fff;color:#1a1a18;resize:vertical;font-family:inherit" placeholder="הערות...">${c.notes||''}</textarea>
+  openModal(`<div class="modal-header"><span>הערות — ${esc(c.name)}</span><button class="action-btn" onclick="closeModal2()"><i class="ti ti-x"></i></button></div>
+    <textarea id="m-note-text" style="width:100%;min-height:110px;margin-top:12px;padding:8px;font-size:14px;border:1px solid rgba(0,0,0,0.22);border-radius:8px;background:#fff;color:#1a1a18;resize:vertical;font-family:inherit" placeholder="הערות...">${esc(c.notes)}</textarea>
     <div class="modal-footer"><button class="btn" onclick="closeModal2()">ביטול</button><button class="btn btn-primary" onclick="saveNote(${id})">שמור</button></div>`);
 }
 function saveNote(id){clients.find(x=>x.id===id).notes=(document.getElementById('m-note-text').value||'').trim();scheduleSave();closeModal2();render();}
 function openPayModal(id){
   const c=clients.find(x=>x.id===id);
   const debt=getDisplayDebt(c,selectedMonth), prevDebt=getPrevDebt(c,selectedMonth), monthCharge=getMonthCharge(c,selectedMonth);
-  openModal(`<div class="modal-header"><span>רישום תשלום — ${c.name}</span><button class="action-btn" onclick="closeModal2()"><i class="ti ti-x"></i></button></div>
+  openModal(`<div class="modal-header"><span>רישום תשלום — ${esc(c.name)}</span><button class="action-btn" onclick="closeModal2()"><i class="ti ti-x"></i></button></div>
     <div class="pay-summary">
-      <div class="pay-row"><span style="color:var(--text2)">חיוב ${MONTHS[selectedMonth]}</span><span>₪${monthCharge.toLocaleString()}</span></div>
+      <div class="pay-row"><span style="color:var(--text2)">חיוב ${monthLabel(selectedMonth)}</span><span>₪${monthCharge.toLocaleString()}</span></div>
       ${prevDebt>0?`<div class="pay-row"><span style="color:var(--text2)">חוב מחודשים קודמים</span><span style="color:var(--coral)">₪${prevDebt.toLocaleString()}</span></div>`:''}
       <div class="pay-row total"><span>סה"כ לתשלום</span><span>₪${debt.toLocaleString()}</span></div>
     </div>
@@ -358,18 +411,73 @@ function openPayModal(id){
 }
 function savePay(id){const c=clients.find(x=>x.id===id);c.paid[selectedMonth]=(c.paid[selectedMonth]||0)+(parseFloat(document.getElementById('m-pay').value)||0);scheduleSave();closeModal2();render();}
 
+// ===== הכנת חשבוניות =====
+// אישור נשמר בנפרד מהסימון "יצאה". הסימון "יצאה" משתנה רק אחרי שהחשבונית הופקה בפועל
+const round2=n=>Math.round((n+Number.EPSILON)*100)/100;
+const money=n=>'₪'+n.toLocaleString('he-IL',{minimumFractionDigits:n%1?2:0,maximumFractionDigits:2});
+// ברירת המחדל: המחיר לפני מע"מ, אלא אם כתוב בהערות "כולל מע"מ"
+function vatMode(c){ return c.vat||(/כולל\s*מע/.test(c.notes||'')?'included':'before'); }
+function invoiceFor(c,k){
+  const amount=getMonthCharge(c,k), v=vatMode(c), t=termAt(c,k);
+  const net=v==='included'?round2(amount/(1+VAT_RATE)):amount;
+  const total=v==='included'?amount:round2(amount*(1+VAT_RATE));
+  const n=c.meetings[k]||0;
+  const desc=t.type==='retainer'?`ריטיינר חודשי, ${monthLabel(k)}`:`${n===1?'פגישה אחת':n+' פגישות'}, ${monthLabel(k)}`;
+  const missing=[]; if(!c.taxId)missing.push('ח.פ. / ת.ז.'); if(!c.email)missing.push('מייל');
+  return {amount,net,vat:round2(total-net),total,desc,missing,allocation:net>ALLOCATION_LIMIT};
+}
+// אישור תקף רק כל עוד הסכומים לא השתנו מאז
+function isApproved(c,k){ const a=c.approved&&c.approved[k]; if(!a) return false; const i=invoiceFor(c,k); return a.net===i.net&&a.total===i.total&&i.amount>0; }
+function toInvoice(k){ return clients.filter(c=>getMonthCharge(c,k)>0&&!c.invoiced[k]).sort((a,b)=>a.name.localeCompare(b.name,'he')); }
+
+function openInvoices(){
+  if(!loaded){ setSyncStatus('err','הנתונים עוד לא נטענו מהגיליון. לחץ על רענן'); return; }
+  const k=selectedMonth, list=toInvoice(k);
+  const waiting=list.filter(c=>!isApproved(c,k)), approved=list.filter(c=>isApproved(c,k));
+  const row=(c,done)=>{ const i=invoiceFor(c,k);
+    return `<div class="inv-row"><div class="inv-head"><label>${done?'':`<input type="checkbox" class="inv-pick" value="${c.id}" onchange="updatePicked()" />`}${esc(c.name)}</label><strong>${money(i.total)}</strong></div>
+      <div class="inv-sub">${esc(i.desc)}<br>${money(i.net)} + מע"מ ${money(i.vat)}
+      ${i.allocation?'<br><span class="inv-warn">מעל 5,000 ₪: ללקוח עוסק נדרש מספר הקצאה</span>':''}
+      ${i.missing.length?`<br><span class="inv-warn">חסר: ${i.missing.join(', ')}</span>`:''}</div>
+      ${done?`<div style="display:flex;gap:6px;margin-top:8px"><button class="btn btn-green" style="padding:4px 10px;font-size:12px" onclick="markIssued(${c.id})">הופקה, סמן כיצאה</button><button class="btn" style="padding:4px 10px;font-size:12px" onclick="unapprove(${c.id})">בטל אישור</button></div>`:''}</div>`; };
+  openModal(`<div class="modal-header"><span>חשבוניות ${monthLabel(k)}</span><button class="action-btn" onclick="closeModal2()"><i class="ti ti-x"></i></button></div>
+    ${list.length?'':'<p style="padding:1.5rem 0;text-align:center;color:var(--text2)">אין חשבוניות שממתינות להפקה בחודש הזה</p>'}
+    ${waiting.length?`<div class="inv-head" style="margin:12px 0 8px"><strong>ממתינות לאישור שלך (${waiting.length})</strong><button class="btn" style="padding:3px 10px;font-size:12px" onclick="pickAll()">בחר הכל</button></div>${waiting.map(c=>row(c,false)).join('')}
+    <button class="btn btn-primary" id="appr-btn" style="width:100%;justify-content:center;margin-top:4px" onclick="approvePicked()" disabled>אשר חשבוניות</button>
+    <p class="price-hint">האישור לא מפיק חשבונית. הוא מעביר אותה לרשימת ההפקה.</p>`:''}
+    ${approved.length?`<div class="inv-head" style="margin:16px 0 8px"><strong>מאושרות, מחכות להפקה (${approved.length})</strong><button class="btn" style="padding:3px 10px;font-size:12px" onclick="exportApproved()">ייצוא לאקסל</button></div>${approved.map(c=>row(c,true)).join('')}`:''}`,true);
+}
+function picked(){ return [...document.querySelectorAll('.inv-pick:checked')].map(x=>clients.find(c=>c.id===Number(x.value))).filter(Boolean); }
+function updatePicked(){ const p=picked(), b=document.getElementById('appr-btn'); b.disabled=!p.length; b.textContent=p.length?`אשר ${p.length} חשבוניות, סה"כ ${money(round2(p.reduce((s,c)=>s+invoiceFor(c,selectedMonth).total,0)))}`:'אשר חשבוניות'; }
+function pickAll(){ const b=[...document.querySelectorAll('.inv-pick')], on=b.some(x=>!x.checked); b.forEach(x=>x.checked=on); updatePicked(); }
+function approvePicked(){
+  picked().forEach(c=>{ const i=invoiceFor(c,selectedMonth); c.approved=c.approved||{}; c.approved[selectedMonth]={net:i.net,vat:i.vat,total:i.total,desc:i.desc,at:new Date().toISOString()}; });
+  scheduleSave();render();openInvoices();
+}
+function unapprove(id){ const c=clients.find(x=>x.id===id); delete c.approved[selectedMonth]; if(!Object.keys(c.approved).length) delete c.approved; scheduleSave();render();openInvoices(); }
+function markIssued(id){ clients.find(x=>x.id===id).invoiced[selectedMonth]=true; scheduleSave();render();openInvoices(); }
+function exportApproved(){
+  if(typeof XLSX==='undefined'){alert('ספריית האקסל עדיין נטענת');return;}
+  const rows=[['שם לקוח','ח.פ. / ת.ז.','מייל','תיאור','לפני מע"מ','מע"מ','סה"כ']];
+  toInvoice(selectedMonth).filter(c=>isApproved(c,selectedMonth)).forEach(c=>{const i=invoiceFor(c,selectedMonth);rows.push([c.name,c.taxId||'',c.email||'',i.desc,i.net,i.vat,i.total]);});
+  const wb=XLSX.utils.book_new(), ws=XLSX.utils.aoa_to_sheet(rows); ws['!cols']=[{wch:22},{wch:14},{wch:26},{wch:32},{wch:12},{wch:12},{wch:12}];
+  XLSX.utils.book_append_sheet(wb,ws,'חשבוניות'); XLSX.writeFile(wb,`חשבוניות_${MONTHS[selectedMonth%12]}_${yearOf(selectedMonth)}.xlsx`);
+}
+
 function exportExcel(){
   if(typeof XLSX==='undefined'){alert('ספריית האקסל עדיין נטענת');return;}
   const wb=XLSX.utils.book_new();
-  MONTHS.forEach((monthName,mi)=>{
+  const y0=selectedMonth-selectedMonth%12, inYear=o=>Object.entries(o).filter(([k])=>k>=y0&&k<y0+12).map(([,v])=>v);
+  MONTHS.forEach((monthName,idx)=>{
+    const mi=y0+idx;
     const rows=[['שם לקוח','סוג','מחיר','פגישות','חיוב חודש','שולם חודש','חוב מצטבר','חשבונית','הערות']];
-    clients.forEach(c=>{const meetings=c.meetings[mi]||0,monthCharge=getMonthCharge(c,mi),paid=c.paid[mi]||0,cumDebt=Math.max(0,getCumulativeDebt(c,mi));rows.push([c.name,c.type==='retainer'?'ריטיינר':'פגישה',c.price,meetings,monthCharge,paid,cumDebt,c.invoiced[mi]?'כן':'לא',c.notes||'']);});
+    clients.forEach(c=>{const t=termAt(c,mi),meetings=c.meetings[mi]||0,monthCharge=getMonthCharge(c,mi),paid=c.paid[mi]||0,cumDebt=Math.max(0,getCumulativeDebt(c,mi));rows.push([c.name,t.type==='retainer'?'ריטיינר':'פגישה',t.price,meetings,monthCharge,paid,cumDebt,c.invoiced[mi]?'כן':'לא',c.notes||'']);});
     const ws=XLSX.utils.aoa_to_sheet(rows);ws['!cols']=[{wch:16},{wch:10},{wch:10},{wch:8},{wch:12},{wch:12},{wch:14},{wch:12},{wch:22}];XLSX.utils.book_append_sheet(wb,ws,monthName);
   });
   const sumRows=[['שם לקוח','סוג','מחיר','סה"כ פגישות','סה"כ חויב','סה"כ שולם','חוב מצטבר','חשבוניות','הערות']];
-  clients.forEach(c=>{const totalM=Object.values(c.meetings).reduce((s,v)=>s+v,0),totalRev=MONTHS.reduce((_,__,mi)=>_+getMonthCharge(c,mi),0),totalPaid=Object.values(c.paid).reduce((s,v)=>s+v,0),totalInv=Object.values(c.invoiced).filter(Boolean).length;sumRows.push([c.name,c.type==='retainer'?'ריטיינר':'פגישה',c.price,totalM,totalRev,totalPaid,totalRev-totalPaid,totalInv+' חודשים',c.notes||'']);});
+  clients.forEach(c=>{const t=termAt(c,y0+11),totalM=inYear(c.meetings).reduce((s,v)=>s+v,0),totalRev=MONTHS.reduce((_,__,mi)=>_+getMonthCharge(c,y0+mi),0),totalPaid=inYear(c.paid).reduce((s,v)=>s+v,0),totalInv=inYear(c.invoiced).filter(Boolean).length;sumRows.push([c.name,t.type==='retainer'?'ריטיינר':'פגישה',t.price,totalM,totalRev,totalPaid,getCumulativeDebt(c,y0+11),totalInv+' חודשים',c.notes||'']);});
   const ws2=XLSX.utils.aoa_to_sheet(sumRows);ws2['!cols']=[{wch:16},{wch:10},{wch:10},{wch:14},{wch:14},{wch:12},{wch:14},{wch:14},{wch:22}];XLSX.utils.book_append_sheet(wb,ws2,'סיכום שנתי');
-  XLSX.writeFile(wb,'לקוחות_'+new Date().getFullYear()+'.xlsx');
+  XLSX.writeFile(wb,'לקוחות_'+yearOf(selectedMonth)+'.xlsx');
 }
 
 document.getElementById('search-input')?.addEventListener('input',render);
