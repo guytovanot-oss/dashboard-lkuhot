@@ -506,5 +506,6 @@ document.getElementById('search-input')?.addEventListener('input',render);
 function render(){initMonths();renderStats();renderTable();}
 initApp();
 </script>
+<script>if('serviceWorker' in navigator){navigator.serviceWorker.register('sw.js');}</script>
 </body>
 </html>
